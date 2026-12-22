@@ -27,13 +27,92 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          mkdir extra
+          mkdir -p extra
           gh release download games --dir extra || echo "No extra games release"
           cd extra
           for f in *.7z; do if [ -f "$f" ]; then 7z x -y "$f" && rm "$f"; fi; done
-      - run: python build_book.py
+      - name: Build opening book (with browser headers)
+        run: |
+          python - << 'PYEOF'
+          import urllib.request, urllib.error, http.client, re, time, runpy
+
+          UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36"
+          MIN_TWIC = 1300
+
+          _orig_putheader = http.client.HTTPConnection.putheader
+          def _patched_putheader(self, header, *values):
+              hs = header.decode("latin-1") if isinstance(header, bytes) else header
+              h = hs.lower()
+              if h == "user-agent":
+                  values = (UA,)
+              elif h == "accept":
+                  values = ("*/*",)
+              elif h == "accept-encoding":
+                  values = ("identity",)
+              return _orig_putheader(self, header, *values)
+          http.client.HTTPConnection.putheader = _patched_putheader
+
+          _orig_request_init = urllib.request.Request.__init__
+          def _patched_request_init(self, url, data=None, headers={}, origin_req_host=None, unverifiable=False, method=None):
+              h = {k: v for k, v in (headers or {}).items() if k.lower() not in ("user-agent", "accept", "accept-encoding", "accept-language")}
+              h["User-Agent"] = UA
+              h["Accept"] = "*/*"
+              h["Accept-Language"] = "en-US,en;q=0.9"
+              h["Accept-Encoding"] = "identity"
+              if "theweekinchess.com" in str(url):
+                  h["Referer"] = "https://theweekinchess.com/"
+              _orig_request_init(self, url, data=data, headers=h, origin_req_host=origin_req_host, unverifiable=unverifiable, method=method)
+          urllib.request.Request.__init__ = _patched_request_init
+
+          _orig_urlopen = urllib.request.urlopen
+          def _patched_urlopen(url, data=None, timeout=60, *args, **kwargs):
+              u = url.full_url if isinstance(url, urllib.request.Request) else str(url)
+              if u.startswith("http://theweekinchess.com"):
+                  u = u.replace("http://", "https://", 1)
+              m = re.search(r"twic(\d+)", u, re.I)
+              if m and int(m.group(1)) < MIN_TWIC:
+                  raise urllib.error.HTTPError(u, 404, "Skipped old TWIC", {}, None)
+              req = urllib.request.Request(u, data=data) if isinstance(url, str) else url
+              last_err = None
+              for attempt in range(3):
+                  try:
+                      return _orig_urlopen(req, data=data, timeout=timeout, *args, **kwargs)
+                  except urllib.error.HTTPError as e:
+                      last_err = e
+                      if e.code in (429, 500, 502, 503, 504):
+                          time.sleep(2 * (attempt + 1))
+                          continue
+                      raise
+                  except Exception as e:
+                      last_err = e
+                      time.sleep(1)
+              raise last_err
+          urllib.request.urlopen = _patched_urlopen
+
+          try:
+              import requests
+              _orig_session_request = requests.Session.request
+              def _patched_session_request(self, method, url, **kwargs):
+                  if str(url).startswith("http://theweekinchess.com"):
+                      url = str(url).replace("http://", "https://", 1)
+                  m = re.search(r"twic(\d+)", str(url), re.I)
+                  if m and int(m.group(1)) < MIN_TWIC:
+                      raise requests.HTTPError("Skipped old TWIC", response=None)
+                  headers = dict(kwargs.get("headers") or {})
+                  headers["User-Agent"] = UA
+                  headers["Accept"] = "*/*"
+                  if "theweekinchess.com" in str(url):
+                      headers["Referer"] = "https://theweekinchess.com/"
+                  kwargs["headers"] = headers
+                  return _orig_session_request(self, method, url, **kwargs)
+              requests.Session.request = _patched_session_request
+          except ImportError:
+              pass
+
+          runpy.run_path("build_book.py", run_name="__main__")
+          PYEOF
       - run: |
-          mkdir site
+          mkdir -p site
           cp index.html app.js chess.js stockfish.js stockfish.wasm book.bin manifest.json sw.js icon-*.png STOCKFISH-LICENSE.txt site/
           sed -i "s/VERSION/${{ github.run_id }}/" site/sw.js
       - uses: actions/upload-pages-artifact@v3
