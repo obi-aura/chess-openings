@@ -1,0 +1,40 @@
+name: Build app
+on:
+  push:
+  workflow_dispatch:
+  schedule:
+    - cron: '0 5 1 * *'
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install chess==1.11.2
+      - name: Fetch extra game collections
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir extra
+          gh release download games --dir extra || echo "No extra games release"
+          cd extra
+          for f in *.7z; do if [ -f "$f" ]; then 7z x -y "$f" && rm "$f"; fi; done
+      - run: python build_book.py
+      - run: |
+          mkdir site
+          cp index.html app.js chess.js stockfish.js stockfish.wasm book.bin manifest.json sw.js icon-*.png STOCKFISH-LICENSE.txt site/
+          sed -i "s/VERSION/${{ github.run_id }}/" site/sw.js
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+      - id: deploy
+        uses: actions/deploy-pages@v4
