@@ -1,33 +1,53 @@
 <!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Chess Openings</title><link rel="manifest" href="manifest.json"><meta name="theme-color" content="#17302b">
 <style>
+*{box-sizing:border-box;border-radius:0!important}
 body{margin:0 auto;max-width:520px;padding:12px;background:#17302b;color:#eef0e6;font:16px/1.4 system-ui,sans-serif}
-h1{font:600 26px Georgia,serif;margin:4px 0 10px}
+h1,h2,.big{font-family:Georgia,serif;font-weight:700;margin:0}h2{font-size:24px}
+[hidden]{display:none!important}
+header{display:flex;justify-content:space-between;align-items:center;margin-bottom:10px}
+header button{flex:none;width:46px;font-size:24px;padding:4px}
 .row{display:flex;gap:8px;margin:8px 0}
-select,button{font:inherit;padding:10px;border-radius:6px;border:1px solid #6d8a7f;background:#21423b;color:inherit;flex:1;min-width:0}
-#board{display:grid;grid-template-columns:repeat(8,1fr);aspect-ratio:1}
-.sq{display:flex;align-items:center;justify-content:center;font-size:min(10.5vw,50px);line-height:1;background:#e4dfc8;user-select:none}
+select,button{font:inherit;padding:10px;border:1px solid #6d8a7f;background:#21423b;color:inherit;flex:1;min-width:0}
+#menu{text-align:center;padding-top:12vh}
+.title{border:3px solid #e4dfc8;padding:38px;font-size:48px;margin-bottom:28px}
+#menu button{display:block;width:80%;margin:14px auto;padding:22px;font:700 30px Georgia,serif}
+.board{display:grid;grid-template-columns:repeat(8,1fr);touch-action:none;user-select:none}
+.sq{aspect-ratio:1;display:flex;align-items:center;justify-content:center;font-size:min(10.5vw,50px);line-height:1;background:#e4dfc8;min-width:0;overflow:visible}
 .sq.d{background:#5f8a74}.sq.sel{box-shadow:inset 0 0 0 4px #e8a317}.sq.hint{box-shadow:inset 0 0 0 4px #d8432f}
-.sq.to{background-image:radial-gradient(#0005 22%,transparent 24%)}
 .w{color:#fff;text-shadow:0 0 2px #000,0 0 2px #000}.b{color:#111}
-#msg{min-height:6em;padding:10px 0;border-bottom:1px solid #6d8a7f;white-space:pre-line}
-#msg.bad{color:#ffc2a8}
-label{display:flex;justify-content:space-between;align-items:center;gap:10px;margin:10px 0}
-label input{width:22px;height:22px}label select{flex:0 0 130px}
+.sq span{position:relative;pointer-events:none}.ghost{position:fixed;font-size:54px;pointer-events:none;transform:translate(-50%,-80%);z-index:9}
+.msg{min-height:3em;padding:8px 0;white-space:pre-line}.bad{color:#ffc2a8}
+table{width:100%;border-collapse:collapse}td,th{border:1px solid #6d8a7f;padding:5px;text-align:left}tr.me{background:#35604f}
+label{display:flex;justify-content:space-between;align-items:center;gap:10px;margin:10px 0}label input{width:22px;height:22px}label select{flex:0 0 150px}
+#grid{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+#grid .board{cursor:pointer}#grid .sq{font-size:min(5vw,24px)}
+.line{display:block;width:100%;text-align:left;margin:6px 0}
 </style>
-<h1>Chess Openings</h1>
-<div class="row"><select id="colour" aria-label="Your colour"><option value="w">I play White</option><option value="b">I play Black</option></select><select id="opening" aria-label="Opponent's opening"></select></div>
-<div id="board"></div><div id="msg" role="status">Loading the game database…</div>
-<div class="row"><button id="new">New game</button><button id="rev">Review</button></div>
+<section id="menu"><h1 class="title">MENU</h1><button id="goPlay">Play</button><button id="goHist">History</button><button id="goSet">Settings</button><button id="goQuick">Quick practice</button></section>
+<header hidden><h2 id="heading"></h2><button id="home" aria-label="Home">⌂</button></header>
+<section id="play" hidden>
+<div id="board" class="board"></div><div id="msg" class="msg" role="status">Loading the game database…</div>
+<div class="row"><button id="new">New game</button><button id="analyse">Analyse</button></div>
+<div id="table"></div>
 <p id="off" role="status">Saving for offline use. Stay online with the app open.</p>
-<details><summary>Spaced repetition settings</summary>
+</section>
+<section id="settings" hidden><label>Your colour<select id="colour"><option value="w">I play White</option><option value="b">I play Black</option></select></label><label>Opponent’s opening<select id="opening"></select></label>
 <label>Spaced repetition<input type="checkbox" id="sr"></label>
 <label>Drill weak, unpopular moves<input type="checkbox" id="weak"></label>
-<label>Drill moves never played before<input type="checkbox" id="novel"></label>
-<label>Review less on lines I score well in<input type="checkbox" id="adapt"></label>
-<label>Due reviews before new games<input type="checkbox" id="first"></label>
+<label>Drill never-played moves<input type="checkbox" id="novel"></label>
+<label>Items I got wrong<select id="wf"></select></label>
+<label>Items I got right<select id="rf"></select></label>
 <label>Unpopular means under<select id="pop"><option value="2">2%</option><option value="5">5%</option><option value="10">10%</option></select></label>
 <label>Weak means losing<select id="loss"><option value="40">0.4 pawns</option><option value="60">0.6 pawns</option><option value="100">1.0 pawn</option></select></label>
-<label>New drills per day<select id="cap"><option>5</option><option>10</option><option>20</option><option value="999">No limit</option></select></label>
-</details>
+<label>New wrong-move drills per day<select id="cap"><option>5</option><option>10</option><option>20</option><option value="999">No limit</option></select></label>
+</section>
+<section id="quick" hidden><div id="qboard" class="board"></div><div id="qmsg" class="msg" role="status"></div><div class="row"><button id="qnext">Next puzzle</button></div></section>
+<section id="history" hidden><div id="grid"></div></section>
+<section id="view" hidden>
+<div id="vboard" class="board"></div><div id="vmsg" class="msg"></div>
+<div class="row"><button id="first">⏮</button><button id="prev">◀</button><button id="nxt">▶</button><button id="last">⏭</button></div>
+<div class="row"><button id="engine">Analyse</button><button id="mine">My game</button><button id="back">Back</button></div>
+<div id="panel" hidden><label>Moves shown ahead<select id="ahead"><option value="2">1</option><option value="4">2</option><option value="6" selected>3</option><option value="8">4</option><option value="10">5</option><option value="16">8</option></select></label><div id="lines"></div></div>
+</section>
 <script type="module" src="app.js"></script>
