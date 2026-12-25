@@ -2,6 +2,8 @@ name: Build app
 on:
   push:
   workflow_dispatch:
+  schedule:
+    - cron: '0 5 1 * *'
 permissions:
   contents: read
   pages: write
@@ -18,117 +20,24 @@ jobs:
         with:
           python-version: '3.12'
       - run: pip install chess==1.11.2
-      - name: Fetch uploaded game files
+      - name: Use the uploaded database if there is one
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release download database -p book.bin && echo "HAVE_DB=yes" >> "$GITHUB_ENV" || echo "No uploaded database, building it"
+      - name: Fetch extra game collections
+        if: env.HAVE_DB != 'yes'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           mkdir extra
-          gh release download games --dir extra || gh release download games -R ${{ github.repository_owner }}/chess-openings --dir extra || echo "No games release"
+          gh release download games --dir extra || echo "No extra games release"
           cd extra
           for f in *.7z; do if [ -f "$f" ]; then 7z x -y "$f" && rm "$f"; fi; done
-      - name: Build the whole database
-        run: |
-          cat > make.py <<'PY'
-          import io, re, os, glob, random, struct, zipfile, subprocess, time, collections, chess, chess.pgn
-          rows, seen = [], set()
-          os.makedirs('raw', exist_ok=True); os.makedirs('db', exist_ok=True)
-          buckets = [open(f'raw/{i:02x}', 'wb') for i in range(256)]
-          random.seed(1)
-          def fnv(s):
-              h = 0xcbf29ce484222325
-              for c in s.encode(): h = ((h ^ c) * 0x100000001b3) & 0xffffffffffffffff
-              return h
-          def use(text):
-              h = dict(re.findall(r'\[(\w+) "([^"]*)"\]', text))
-              try:
-                  if min(int(h['WhiteElo']), int(h['BlackElo'])) < 2400: return
-              except (KeyError, ValueError): return
-              if h.get('Site', '').endswith(' INT') or 'online' in h.get('Event', '').lower() or 'FEN' in h or 'Variant' in h: return
-              game = chess.pgn.read_game(io.StringIO(text))
-              if not game or game.errors: return
-              moves = list(game.mainline_moves())
-              name = lambda k: h.get(k, '').split(',')[0].strip().lower()
-              sig = hash((name('White'), name('Black'), h.get('Date', '')[:4], tuple(moves)))
-              if sig in seen: return
-              seen.add(sig)
-              b, sans, options = game.board(), [], []
-              for i, m in enumerate(moves):
-                  if i >= 20:
-                      pieces = chess.popcount(b.occupied & ~b.pawns & ~b.kings)
-                      if pieces <= 6: break
-                      sparse = any(chess.popcount(b.occupied_co[c] & r) < 4 for c, r in ((True, chess.BB_RANK_1), (False, chess.BB_RANK_8)))
-                      if i >= 30 or pieces <= 10 or sparse:
-                          if i < len(moves) - 4: options.append(b.fen())
-                          k = fnv(b.epd())
-                          buckets[k >> 56].write(struct.pack('>QH', k, m.from_square | m.to_square << 6 | (m.promotion or 0) << 12))
-                  if i < 20: sans.append(b.san(m))
-                  b.push(m)
-              if not options: return
-              rows.append(' '.join(sans) + '\t' + random.choice(options))
-
-          def add(stream):
-              game = []
-              for line in stream:
-                  if line.startswith('[Event ') and game:
-                      use(''.join(game)); game = []
-                  game.append(line)
-              use(''.join(game))
-          def add_zip(source):
-              with zipfile.ZipFile(source) as z:
-                  for f in z.namelist():
-                      if f.lower().endswith('.pgn'): add(io.TextIOWrapper(z.open(f), encoding='latin-1'))
-
-          # 1. every file attached to a "games" release
-          for f in glob.glob('extra/**/*', recursive=True):
-              if f.lower().endswith('.zip'): add_zip(f)
-              elif f.lower().endswith('.pgn'):
-                  with open(f, encoding='latin-1') as s: add(s)
-              print(f, len(seen), flush=True)
-          uploaded = len(seen)
-
-          # 2. every issue of The Week in Chess from 920, retrying each one
-          AGENT = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Safari/537.36'
-          def fetch(n):
-              for attempt in range(4):
-                  r = subprocess.run(['curl', '-sL', '-o', 'twic.zip', '-w', '%{http_code}', '-A', AGENT, '-H', 'Accept: */*',
-                                      '-e', 'https://theweekinchess.com/twic', f'https://theweekinchess.com/zips/twic{n}g.zip'], capture_output=True, text=True)
-                  if r.stdout == '200' and zipfile.is_zipfile('twic.zip'): return True
-                  print(n, 'HTTP', r.stdout, flush=True)
-                  if r.stdout == '404': return False
-                  time.sleep(5 * (attempt + 1))
-              return False
-          n, misses, failed = 920, 0, []
-          while misses < 3:
-              if fetch(n):
-                  add_zip('twic.zip'); failed += range(n - misses, n); misses = 0; print(n, len(seen), flush=True)
-              else:
-                  misses += 1
-                  if n < 1650: failed.append(n); misses = 0
-                  if len(failed) > 10 and len(seen) == uploaded: break   # the site is refusing us
-              n += 1
-              time.sleep(1)
-
-          print('games used:', len(seen), '- issues that failed:', failed)
-          if failed and not uploaded: raise SystemExit(f'STOPPED so nothing is skipped: could not download TWIC issues {failed[:10]}. Attach PGN files to a release tagged "games" and run again.')
-          if len(seen) < 1000: raise SystemExit('Too few games found - see the messages above')
-
-          total = 0
-          for i, f in enumerate(buckets):
-              f.close()
-              with open(f.name, 'rb') as raw: count = collections.Counter(struct.iter_unpack('>QH', raw.read()))
-              with open(f'db/{i:02x}.bin', 'wb') as out:
-                  for (k, code), c in sorted(count.items()): out.write(struct.pack('>QHI', k, code, c))
-              total += len(count) * 14
-              os.remove(f.name)
-          if total > 900_000_000: raise SystemExit('Database is over the GitHub Pages size limit: attach fewer files')
-          open('positions.txt', 'w').write('\n'.join(rows))
-          print('database MB:', total // 1_000_000)
-          PY
-          python make.py
+      - run: python build_book.py
+        if: env.HAVE_DB != 'yes'
       - run: |
           mkdir site
-          cp index.html app.js chess.js stockfish.js stockfish.wasm positions.txt manifest.json sw.js icon-*.png STOCKFISH-LICENSE.txt site/
-          cp -r db site/
+          cp index.html app.js chess.js stockfish.js stockfish.wasm book.bin manifest.json sw.js icon-*.png STOCKFISH-LICENSE.txt site/
           sed -i "s/VERSION/${{ github.run_id }}/" site/sw.js
       - uses: actions/upload-pages-artifact@v3
         with:
