@@ -1,5 +1,5 @@
 """Builds book.bin from every over-the-board game found where BOTH players are rated 2400+."""
-import io, re, glob, struct, zipfile, urllib.request, chess.pgn
+import io, re, glob, struct, zipfile, subprocess, time, chess.pgn
 MIN_ELO, PLIES, FIRST_ISSUE = 2400, 30, 920
 book, seen = {}, set()
 
@@ -47,16 +47,31 @@ def add_file(source, name):
 for f in glob.glob('*.pgn') + glob.glob('extra/**/*', recursive=True):
     add_file(f, f); print(f, len(seen), flush=True)
 
-n, misses = FIRST_ISSUE, 0
-while misses < 5 or n < 1650:
-    try:
-        req = urllib.request.Request(f'https://theweekinchess.com/zips/twic{n}g.zip', headers={'User-Agent': 'Mozilla/5.0'})
-        add_file(io.BytesIO(urllib.request.urlopen(req, timeout=60).read()), 'twic.zip')
-        misses = 0; print(n, len(seen), flush=True)
-    except Exception as e:
-        misses += 1; print(n, 'skipped', e, flush=True)
-    n += 1
+AGENT = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Safari/537.36'
+def fetch(n):
+    for attempt in range(4):
+        r = subprocess.run(['curl', '-sL', '-o', 'twic.zip', '-w', '%{http_code}', '-A', AGENT, '-H', 'Accept: */*',
+                            '-e', 'https://theweekinchess.com/twic', f'https://theweekinchess.com/zips/twic{n}g.zip'], capture_output=True, text=True)
+        if r.stdout == '200' and zipfile.is_zipfile('twic.zip'): return True
+        print(n, 'HTTP', r.stdout, flush=True)
+        if r.stdout == '404': return False
+        time.sleep(5 * (attempt + 1))
+    return False
 
+uploaded = len(seen)
+n, misses, failed = FIRST_ISSUE, 0, []
+while misses < 3:
+    if fetch(n):
+        add_file('twic.zip', 'twic.zip'); failed += range(n - misses, n); misses = 0; print(n, len(seen), flush=True)
+    else:
+        misses += 1
+        if n < 1650: failed.append(n); misses = 0
+        if len(failed) > 10 and len(seen) == uploaded: break
+    n += 1
+    time.sleep(1)
+
+print('issues that failed:', failed)
+if failed and not uploaded: raise SystemExit(f'Could not download TWIC issues {failed[:10]}. Attach PGN files to a release tagged "games" and run again.')
 print('games used:', len(seen))
 if len(seen) < 1000: raise SystemExit('Too few games found - see the messages above')
 with open('book.bin', 'wb') as out:
