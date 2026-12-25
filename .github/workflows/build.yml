@@ -2,45 +2,313 @@ name: Build app
 on:
   push:
   workflow_dispatch:
-  schedule:
-    - cron: '0 5 1 * *'
 permissions:
-  contents: read
-  pages: write
-  id-token: write
+  contents: write
 jobs:
   build:
     runs-on: ubuntu-latest
-    environment:
-      name: github-pages
-      url: ${{ steps.deploy.outputs.page_url }}
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - run: pip install chess==1.11.2
-      - name: Use the uploaded database if there is one
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: gh release download database -p book.bin && echo "HAVE_DB=yes" >> "$GITHUB_ENV" || echo "No uploaded database, building it"
-      - name: Fetch extra game collections
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+      - name: Copy the database from your website
+        run: |
+          base="https://${{ github.repository_owner }}.github.io/chess-middlegames"
+          mkdir -p db
+          ok=1
+          curl -fsL --retry 3 -o positions.txt "$base/positions.txt" || ok=0
+          for i in $(seq 0 255); do
+            h=$(printf %02x $i)
+            curl -fsL --retry 3 -o "db/$h.bin" "$base/db/$h.bin" || { ok=0; break; }
+          done
+          if [ $ok = 1 ]; then echo "HAVE_DB=yes" >> "$GITHUB_ENV"; du -sh db positions.txt; else rm -rf db positions.txt; echo "Not on the website, building it"; fi
+      - name: Fetch uploaded game files
         if: env.HAVE_DB != 'yes'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           mkdir extra
-          gh release download games --dir extra || echo "No extra games release"
+          gh release download games --dir extra || gh release download games -R ${{ github.repository_owner }}/chess-openings --dir extra || echo "No games release"
           cd extra
           for f in *.7z; do if [ -f "$f" ]; then 7z x -y "$f" && rm "$f"; fi; done
-      - run: python build_book.py
+      - name: Build the whole database
         if: env.HAVE_DB != 'yes'
-      - run: |
-          mkdir site
-          cp index.html app.js chess.js stockfish.js stockfish.wasm book.bin manifest.json sw.js icon-*.png STOCKFISH-LICENSE.txt site/
-          sed -i "s/VERSION/${{ github.run_id }}/" site/sw.js
-      - uses: actions/upload-pages-artifact@v3
-        with:
-          path: site
-      - id: deploy
-        uses: actions/deploy-pages@v4
+        run: |
+          pip install chess==1.11.2
+          cat > make.py <<'PY'
+          import io, re, os, glob, random, struct, zipfile, subprocess, time, collections, chess, chess.pgn
+          rows, seen = [], set()
+          os.makedirs('raw', exist_ok=True); os.makedirs('db', exist_ok=True)
+          buckets = [open(f'raw/{i:02x}', 'wb') for i in range(256)]
+          random.seed(1)
+          def fnv(s):
+              h = 0xcbf29ce484222325
+              for c in s.encode(): h = ((h ^ c) * 0x100000001b3) & 0xffffffffffffffff
+              return h
+          def use(text):
+              h = dict(re.findall(r'\[(\w+) "([^"]*)"\]', text))
+              try:
+                  if min(int(h['WhiteElo']), int(h['BlackElo'])) < 2400: return
+              except (KeyError, ValueError): return
+              if h.get('Site', '').endswith(' INT') or 'online' in h.get('Event', '').lower() or 'FEN' in h or 'Variant' in h: return
+              game = chess.pgn.read_game(io.StringIO(text))
+              if not game or game.errors: return
+              moves = list(game.mainline_moves())
+              name = lambda k: h.get(k, '').split(',')[0].strip().lower()
+              sig = hash((name('White'), name('Black'), h.get('Date', '')[:4], tuple(moves)))
+              if sig in seen: return
+              seen.add(sig)
+              b, sans, options = game.board(), [], []
+              for i, m in enumerate(moves):
+                  if i >= 20:
+                      pieces = chess.popcount(b.occupied & ~b.pawns & ~b.kings)
+                      if pieces <= 6: break
+                      sparse = any(chess.popcount(b.occupied_co[c] & r) < 4 for c, r in ((True, chess.BB_RANK_1), (False, chess.BB_RANK_8)))
+                      if i >= 30 or pieces <= 10 or sparse:
+                          if i < len(moves) - 4: options.append(b.fen())
+                          k = fnv(b.epd())
+                          buckets[k >> 56].write(struct.pack('>QH', k, m.from_square | m.to_square << 6 | (m.promotion or 0) << 12))
+                  if i < 20: sans.append(b.san(m))
+                  b.push(m)
+              if not options: return
+              rows.append(' '.join(sans) + '\t' + random.choice(options))
+
+          def add(stream):
+              game = []
+              for line in stream:
+                  if line.startswith('[Event ') and game:
+                      use(''.join(game)); game = []
+                  game.append(line)
+              use(''.join(game))
+          def add_zip(source):
+              with zipfile.ZipFile(source) as z:
+                  for f in z.namelist():
+                      if f.lower().endswith('.pgn'): add(io.TextIOWrapper(z.open(f), encoding='latin-1'))
+
+          # 1. every file attached to a "games" release
+          for f in glob.glob('extra/**/*', recursive=True):
+              if f.lower().endswith('.zip'): add_zip(f)
+              elif f.lower().endswith('.pgn'):
+                  with open(f, encoding='latin-1') as s: add(s)
+              print(f, len(seen), flush=True)
+          uploaded = len(seen)
+
+          # 2. every issue of The Week in Chess from 920, retrying each one
+          AGENT = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Safari/537.36'
+          def fetch(n):
+              for attempt in range(4):
+                  r = subprocess.run(['curl', '-sL', '-o', 'twic.zip', '-w', '%{http_code}', '-A', AGENT, '-H', 'Accept: */*',
+                                      '-e', 'https://theweekinchess.com/twic', f'https://theweekinchess.com/zips/twic{n}g.zip'], capture_output=True, text=True)
+                  if r.stdout == '200' and zipfile.is_zipfile('twic.zip'): return True
+                  print(n, 'HTTP', r.stdout, flush=True)
+                  if r.stdout == '404': return False
+                  time.sleep(5 * (attempt + 1))
+              return False
+          n, misses, failed = 920, 0, []
+          while misses < 3:
+              if fetch(n):
+                  add_zip('twic.zip'); failed += range(n - misses, n); misses = 0; print(n, len(seen), flush=True)
+              else:
+                  misses += 1
+                  if n < 1650: failed.append(n); misses = 0
+                  if len(failed) > 10 and len(seen) == uploaded: break   # the site is refusing us
+              n += 1
+              time.sleep(1)
+
+          print('games used:', len(seen), '- issues that failed:', failed)
+          if failed and not uploaded: raise SystemExit(f'STOPPED so nothing is skipped: could not download TWIC issues {failed[:10]}. Attach PGN files to a release tagged "games" and run again.')
+          if len(seen) < 1000: raise SystemExit('Too few games found - see the messages above')
+
+          total = 0
+          for i, f in enumerate(buckets):
+              f.close()
+              with open(f.name, 'rb') as raw: count = collections.Counter(struct.iter_unpack('>QH', raw.read()))
+              with open(f'db/{i:02x}.bin', 'wb') as out:
+                  for (k, code), c in sorted(count.items()): out.write(struct.pack('>QHI', k, code, c))
+              total += len(count) * 14
+              os.remove(f.name)
+          if total > 900_000_000: raise SystemExit('Database is over the GitHub Pages size limit: attach fewer files')
+          open('positions.txt', 'w').write('\n'.join(rows))
+          print('database MB:', total // 1_000_000)
+          PY
+          python make.py
+      - name: Signing key (keeps your progress across updates)
+        run: |
+          base64 -d > key.p12 <<'KEY'
+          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
+          KEY
+      - name: Make the Android project
+        run: |
+          A=app/src/main
+          mkdir -p $A/assets $A/java/com/personal/chessmiddlegames $A/res/drawable-nodpi $A/res/drawable $A/res/mipmap-anydpi-v26 $A/res/values
+          cp index.html chess.js stockfish.js stockfish.wasm positions.txt $A/assets/
+          cp -r db $A/assets/
+          cp STOCKFISH-LICENSE.txt $A/assets/ || true
+          cp icon-512.png $A/res/drawable-nodpi/knight.png
+          cat > patch.py <<'PY'
+          import re
+          s = open('app.js').read()
+          i, j = s.index('// every piece is saved once'), s.index("navigator.serviceWorker?.register")
+          k = s.index('\n', j)
+          loader = """(async()=>{try{rows=(await(await load('positions.txt')).text()).split('\\n');book=true;$('off').textContent='Built into the app. Works offline.';if(page=='play')start()}
+          catch{say('The database is missing from this build.',true)}})();"""
+          open('app/src/main/assets/app.js', 'w').write(s[:i] + loader + s[k:])
+          PY
+          python patch.py
+          cat > settings.gradle <<'F'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          include ':app'
+          F
+          echo "org.gradle.jvmargs=-Xmx5g" > gradle.properties
+          cat > app/build.gradle <<'F'
+          plugins { id 'com.android.application' version '8.7.3' }
+          android {
+              namespace 'com.personal.chessmiddlegames'
+              compileSdk 34
+              defaultConfig {
+                  applicationId 'com.personal.chessmiddlegames'
+                  minSdk 29
+                  targetSdk 34
+                  versionCode Integer.parseInt(System.getenv('GITHUB_RUN_NUMBER'))
+                  versionName System.getenv('GITHUB_RUN_NUMBER')
+              }
+              signingConfigs { fixed { storeFile file('../key.p12'); storePassword 'chessmid'; keyAlias 'app'; keyPassword 'chessmid'; storeType 'pkcs12' } }
+              buildTypes { debug { signingConfig signingConfigs.fixed } }
+              androidResources { noCompress 'bin' }
+          }
+          F
+          cat > $A/AndroidManifest.xml <<'F'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.VIBRATE"/>
+              <application android:label="Chess Middlegames" android:icon="@mipmap/ic_launcher" android:allowBackup="true"
+                  android:theme="@style/App">
+                  <activity android:name=".MainActivity" android:exported="true"
+                      android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|uiMode">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN"/>
+                          <category android:name="android.intent.category.LAUNCHER"/>
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          F
+          cat > $A/res/values/styles.xml <<'F'
+          <resources>
+              <color name="bg">#17302b</color>
+              <color name="cream">#e4dfc8</color>
+              <style name="App" parent="android:Theme.Material.NoActionBar">
+                  <item name="android:windowBackground">@color/bg</item>
+                  <item name="android:statusBarColor">@color/bg</item>
+                  <item name="android:navigationBarColor">@color/bg</item>
+              </style>
+          </resources>
+          F
+          cat > $A/res/drawable/front.xml <<'F'
+          <inset xmlns:android="http://schemas.android.com/apk/res/android" android:drawable="@drawable/knight" android:inset="14%"/>
+          F
+          cat > $A/res/mipmap-anydpi-v26/ic_launcher.xml <<'F'
+          <adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+              <background android:drawable="@color/cream"/>
+              <foreground android:drawable="@drawable/front"/>
+          </adaptive-icon>
+          F
+          cat > $A/java/com/personal/chessmiddlegames/MainActivity.java <<'F'
+          package com.personal.chessmiddlegames;
+
+          import android.app.Activity;
+          import android.os.Bundle;
+          import android.webkit.WebResourceRequest;
+          import android.webkit.WebResourceResponse;
+          import android.webkit.WebView;
+          import android.webkit.WebViewClient;
+          import java.io.ByteArrayInputStream;
+          import java.util.HashMap;
+
+          public class MainActivity extends Activity {
+              private WebView web;
+
+              @Override
+              protected void onCreate(Bundle state) {
+                  super.onCreate(state);
+                  web = new WebView(this);
+                  web.getSettings().setJavaScriptEnabled(true);
+                  web.getSettings().setDomStorageEnabled(true);
+                  web.setBackgroundColor(0xff17302b);
+                  web.setWebViewClient(new WebViewClient() {
+                      @Override
+                      public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
+                          if (!"appassets.local".equals(request.getUrl().getHost())) return null;
+                          String path = request.getUrl().getPath().substring(1);
+                          String type = path.endsWith(".js") ? "text/javascript" : path.endsWith(".wasm") ? "application/wasm"
+                                  : path.endsWith(".html") ? "text/html" : path.endsWith(".txt") ? "text/plain" : "application/octet-stream";
+                          try {
+                              return new WebResourceResponse(type, "utf-8", getAssets().open(path));
+                          } catch (Exception e) {
+                              return new WebResourceResponse("text/plain", "utf-8", 404, "Not found",
+                                      new HashMap<String, String>(), new ByteArrayInputStream(new byte[0]));
+                          }
+                      }
+                  });
+                  setContentView(web);
+                  web.loadUrl("https://appassets.local/index.html");
+              }
+
+              // back button returns to the menu first, then leaves the app
+              @Override
+              public void onBackPressed() {
+                  web.evaluateJavascript("(()=>{const h=document.querySelector('header');if(h.hidden)return false;document.getElementById('home').click();return true})()",
+                          went -> { if (!"true".equals(went)) finish(); });
+              }
+          }
+          F
+      - run: gradle assembleDebug --no-daemon
+      - name: Publish the APK
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp app/build/outputs/apk/debug/app-debug.apk ChessMiddlegames.apk
+          ls -lh ChessMiddlegames.apk
+          gh release create "apk-${{ github.run_number }}-${{ github.run_attempt }}" ChessMiddlegames.apk --title "Chess Middlegames ${{ github.run_number }}" --notes "Tap ChessMiddlegames.apk to download." --latest
