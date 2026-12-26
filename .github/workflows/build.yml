@@ -388,13 +388,21 @@ jobs:
           BgBhAHAAcDAjBgkqhkiG9w0BCRUxFgQURVFjKGpbd1+UCUDCl3kM2P3KqPYwQTAxMA0GCWCGSAFlAwQCAQUABCAemjOPegr4AaFc
           xWmuOmvtdn/hg+nY4OJNncnccwSNkAQI95Opjlecze8CAggA
           KEY
+      - name: Fetch the full-strength engine
+        run: |
+          npm pack stockfish@17.1.0
+          tar xzf stockfish-17.1.0.tgz
+          cp package/src/stockfish-17.1-single-a496a04.js stockfish.js
+          for i in 0 1 2 3 4 5; do cp package/src/stockfish-17.1-single-a496a04-part-$i.wasm stockfish-part-$i.wasm; done
       - name: Make the Android project
         run: |
           A=app/src/main
           mkdir -p $A/assets $A/java/com/personal/chessopenings $A/res/drawable-nodpi $A/res/drawable $A/res/mipmap-anydpi-v26 $A/res/values
-          cp index.html app.js chess.js stockfish.js stockfish.wasm book.bin $A/assets/
+          cp index.html app.js chess.js stockfish.js stockfish-part-*.wasm book.bin $A/assets/
           cp STOCKFISH-LICENSE.txt $A/assets/ || true
           cp knight.png $A/res/drawable-nodpi/knight.png
+          sed -i "s/'go depth 14'/'go depth '+(multi>1?16:18)/" $A/assets/app.js
+          grep -q 'multi>1?16:18' $A/assets/app.js
           cat > settings.gradle <<'F'
           pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
           dependencyResolutionManagement { repositories { google(); mavenCentral() } }
